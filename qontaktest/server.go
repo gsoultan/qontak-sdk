@@ -1,9 +1,13 @@
-// Package qontaktest is a fake Qontak API for tests. It checks every
-// request's HMAC signature, keeps what was sent, answers like Qontak does,
-// and can be told to fail a route.
+// Package qontaktest is a fake Qontak API for tests. It serves the chat API
+// both as the Mekari gateway does (under /qontak/chat/v1, HMAC signed, with
+// a Digest on writes) and as Qontak's legacy host does (under /api/open/v1,
+// with a bearer token renewed at /oauth/token). It checks every request's
+// credentials, keeps what was sent, answers like Qontak does, and can be
+// told to fail a route.
 package qontaktest
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"encoding/json"
 	"fmt"
@@ -22,6 +26,16 @@ const (
 	ClientID     = "test-client"
 	ClientSecret = "test-secret"
 )
+
+// The token pair the server starts with, for a client built with
+// TokenClient. Each refresh replaces both.
+const (
+	AccessToken  = "test-access-token"
+	RefreshToken = "test-refresh-token"
+)
+
+// TokenLifetime is the expires_in the server gives a refreshed token.
+const TokenLifetime = 365 * 24 * time.Hour
 
 // IntegrationID and TemplateID name the integration and template the
 // server starts with.
@@ -68,6 +82,12 @@ type Server struct {
 	seq          int
 	// ContactListDone makes a new contact list finish at once.
 	ContactListDone bool
+
+	// AccessToken and RefreshToken are the pair the legacy API takes now.
+	AccessToken  string
+	RefreshToken string
+	// Refreshes counts the tokens issued at /oauth/token.
+	Refreshes int
 }
 
 // New starts a fake server with one WhatsApp integration and one approved
@@ -81,6 +101,8 @@ func New() *Server {
 		Webhooks:        map[string]any{},
 		failures:        map[string]*Failure{},
 		ContactListDone: true,
+		AccessToken:     AccessToken,
+		RefreshToken:    RefreshToken,
 	}
 	in := qontak.Integration{ID: IntegrationID, TargetChannel: qontak.ChannelWhatsApp, CreatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	in.Settings.AccountName = "Test Account"
@@ -104,12 +126,35 @@ func (s *Server) Client(opts ...qontak.Option) *qontak.Client {
 	return c
 }
 
+// TokenClient returns a client for the server's legacy API, holding the
+// server's starting token pair unless tok is given.
+func (s *Server) TokenClient(tok *qontak.Token, opts ...qontak.Option) *qontak.Client {
+	t := qontak.Token{AccessToken: AccessToken, RefreshToken: RefreshToken}
+	if tok != nil {
+		t = *tok
+	}
+	all := append([]qontak.Option{qontak.WithBaseURL(s.URL), qontak.WithInsecureHTTP()}, opts...)
+	c, err := qontak.NewWithToken(t, all...)
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
+// ExpireToken makes the server refuse its current access token, as Qontak
+// does once a token lapses. The refresh token keeps working.
+func (s *Server) ExpireToken() {
+	s.mu.Lock()
+	s.AccessToken = "expired-" + s.AccessToken
+	s.mu.Unlock()
+}
+
 // Lock and Unlock guard the exported fields.
 func (s *Server) Lock()   { s.mu.Lock() }
 func (s *Server) Unlock() { s.mu.Unlock() }
 
-// Fail makes the route "METHOD /path" (the path after /qontak/chat/v1,
-// with {id} for an ID) answer f.
+// Fail makes the route "METHOD /path" (the path after /qontak/chat/v1 or
+// /api/open/v1, with {id} for an ID) answer f.
 func (s *Server) Fail(route string, f Failure) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -144,11 +189,22 @@ func (s *Server) AddRoom(r qontak.Room) {
 	s.mu.Unlock()
 }
 
-const prefix = "/qontak/chat/v1"
+const (
+	prefix       = "/qontak/chat/v1"
+	legacyPrefix = "/api/open/v1"
+)
+
+// chatPath is path after the gateway's or the legacy host's prefix.
+func chatPath(path string) string {
+	if p, ok := strings.CutPrefix(path, legacyPrefix); ok {
+		return p
+	}
+	return strings.TrimPrefix(path, prefix)
+}
 
 // routeOf replaces IDs in a path with {id}.
 func routeOf(path string) string {
-	parts := strings.Split(strings.TrimPrefix(path, prefix), "/")
+	parts := strings.Split(chatPath(path), "/")
 	for i, p := range parts {
 		if len(p) >= 8 && strings.Contains(p, "-") {
 			parts[i] = "{id}"
@@ -163,12 +219,23 @@ func (s *Server) nextID() string {
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
-	if !strings.HasPrefix(r.URL.Path, prefix) {
-		writeErr(w, http.StatusNotFound, "not found")
+	if r.URL.Path == "/oauth/token" {
+		s.token(w, r)
 		return
 	}
-	if !s.verify(r) {
-		writeErr(w, http.StatusUnauthorized, "HMAC signature cannot be verified")
+	switch {
+	case strings.HasPrefix(r.URL.Path, prefix):
+		if !s.verify(r) {
+			writeErr(w, http.StatusUnauthorized, "HMAC signature cannot be verified")
+			return
+		}
+	case strings.HasPrefix(r.URL.Path, legacyPrefix):
+		if !s.verifyBearer(r) {
+			writeErr(w, http.StatusUnauthorized, "The access token is invalid")
+			return
+		}
+	default:
+		writeErr(w, http.StatusNotFound, "not found")
 		return
 	}
 	req, err := record(r)
@@ -203,7 +270,81 @@ func (s *Server) verify(r *http.Request) bool {
 		return false
 	}
 	want := qontak.NewSigner(ClientID, ClientSecret).Authorization(date, r.Method, r.URL.RequestURI())
-	return hmac.Equal([]byte(r.Header.Get("Authorization")), []byte(want))
+	if !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte(want)) {
+		return false
+	}
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		b, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
+		if err != nil {
+			return false
+		}
+		r.Body = io.NopCloser(bytes.NewReader(b))
+		return hmac.Equal([]byte(r.Header.Get("Digest")), []byte(qontak.Digest(b)))
+	}
+	return true
+}
+
+func (s *Server) verifyBearer(r *http.Request) bool {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	s.mu.Lock()
+	want := s.AccessToken
+	s.mu.Unlock()
+	return ok && hmac.Equal([]byte(tok), []byte(want))
+}
+
+// token answers POST /oauth/token with a new pair for the current refresh
+// token and Qontak's published refresh client.
+func (s *Server) token(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RefreshToken string `json:"refresh_token"`
+		GrantType    string `json:"grant_type"`
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
+	}
+	if r.Method != http.MethodPost || json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body) != nil {
+		writeOAuthErr(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests = append(s.requests, Request{Method: r.Method, Path: r.URL.Path})
+	if f := s.failures["POST /oauth/token"]; f != nil {
+		f.Times--
+		if f.Times <= 0 {
+			delete(s.failures, "POST /oauth/token")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(f.Status)
+		_, _ = io.WriteString(w, f.Body)
+		return
+	}
+	switch {
+	case body.GrantType != "refresh_token":
+		writeOAuthErr(w, http.StatusBadRequest, "unsupported_grant_type")
+		return
+	case body.ClientID != qontak.LegacyRefreshClientID || body.ClientSecret != qontak.LegacyRefreshClientSecret:
+		writeOAuthErr(w, http.StatusUnauthorized, "invalid_client")
+		return
+	case body.RefreshToken == "" || !hmac.Equal([]byte(body.RefreshToken), []byte(s.RefreshToken)):
+		writeOAuthErr(w, http.StatusBadRequest, "invalid_grant")
+		return
+	}
+	s.Refreshes++
+	s.AccessToken = fmt.Sprintf("access-%d", s.Refreshes)
+	s.RefreshToken = fmt.Sprintf("refresh-%d", s.Refreshes)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"access_token": s.AccessToken, "token_type": "Bearer",
+		"expires_in": int64(TokenLifetime / time.Second), "refresh_token": s.RefreshToken,
+		"created_at": time.Now().Unix(),
+	})
+}
+
+func writeOAuthErr(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": code, "error_description": "refresh refused: " + code})
 }
 
 func record(r *http.Request) (Request, error) {

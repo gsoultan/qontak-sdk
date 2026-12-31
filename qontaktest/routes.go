@@ -11,7 +11,7 @@ import (
 
 // route answers a request whose signature passed. s.mu is held.
 func (s *Server) route(w http.ResponseWriter, r *http.Request, req Request) {
-	path := strings.TrimPrefix(r.URL.Path, prefix)
+	path := chatPath(r.URL.Path)
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	switch {
 	case r.Method == http.MethodGet && path == "/integrations":

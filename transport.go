@@ -100,7 +100,7 @@ func (f *formBody) file(name, filename string, r io.Reader) {
 	}
 }
 
-func (f *formBody) encode() (io.Reader, string, error) {
+func (f *formBody) encode() ([]byte, string, error) {
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
 	for _, fld := range f.fields {
@@ -121,20 +121,22 @@ func (f *formBody) encode() (io.Reader, string, error) {
 	if err := w.Close(); err != nil {
 		return nil, "", err
 	}
-	return &buf, w.FormDataContentType(), nil
+	return buf.Bytes(), w.FormDataContentType(), nil
 }
 
 // do sends c and decodes the envelope's data into out (when out is not nil)
 // and returns the pagination.
 func (c *Client) do(ctx context.Context, k call, out any) (Pagination, error) {
 	u := *c.base
-	u.Path = c.base.Path + chatPrefix + k.path
+	u.Path = c.base.Path + c.prefix + k.path
 	u.RawPath = ""
 	if len(k.query) > 0 {
 		u.RawQuery = k.query.Encode()
 	}
 
-	var body io.Reader
+	// The body is read into memory once, so it can be hashed for the
+	// Digest header and sent again after a token refresh.
+	var body []byte
 	contentType := ""
 	switch {
 	case k.form != nil:
@@ -148,36 +150,15 @@ func (c *Client) do(ctx context.Context, k call, out any) (Pagination, error) {
 		if err != nil {
 			return Pagination{}, fmt.Errorf("qontak: encode request: %w", err)
 		}
-		body, contentType = bytes.NewReader(b), "application/json"
+		body, contentType = b, "application/json"
 	}
 
-	if _, ok := ctx.Deadline(); !ok && c.http.Timeout == 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
-		defer cancel()
-	}
-	req, err := http.NewRequestWithContext(ctx, k.method, u.String(), body)
+	ctx, cancel := c.bound(ctx)
+	defer cancel()
+
+	resp, raw, err := c.send(ctx, k, u.String(), body, contentType)
 	if err != nil {
 		return Pagination{}, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", c.agent)
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	c.signer.Sign(req, c.now())
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return Pagination{}, fmt.Errorf("qontak: %s %s: %w", k.method, k.path, err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBody+1))
-	if err != nil {
-		return Pagination{}, fmt.Errorf("qontak: read response: %w", err)
-	}
-	if int64(len(raw)) > c.maxBody {
-		return Pagination{}, fmt.Errorf("qontak: response larger than %d bytes", c.maxBody)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return Pagination{}, newAPIError(resp, raw)
@@ -199,4 +180,70 @@ func (c *Client) do(ctx context.Context, k call, out any) (Pagination, error) {
 		return Pagination{}, fmt.Errorf("qontak: decode data: %w", err)
 	}
 	return env.Meta.Pagination, nil
+}
+
+// bound gives ctx the default timeout when neither it nor the HTTP client
+// has one.
+func (c *Client) bound(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); !ok && c.http.Timeout == 0 {
+		return context.WithTimeout(ctx, DefaultTimeout)
+	}
+	return ctx, func() {}
+}
+
+// send makes the request and reads the response. A token client whose
+// token Qontak refuses with 401 refreshes it and sends once more.
+func (c *Client) send(ctx context.Context, k call, target string, body []byte, contentType string) (*http.Response, []byte, error) {
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, k.method, target, bytes.NewReader(body))
+		if err != nil {
+			return nil, nil, err
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", c.agent)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		sent := ""
+		if c.tokens != nil {
+			sent, err = c.accessToken(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			req.Header.Set("Authorization", "Bearer "+sent)
+		} else {
+			if hasBody(k.method) {
+				req.Header.Set("Digest", Digest(body))
+			}
+			c.signer.Sign(req, c.now())
+		}
+
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return nil, nil, fmt.Errorf("qontak: %s %s: %w", k.method, k.path, err)
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBody+1))
+		resp.Body.Close()
+		if err != nil {
+			return nil, nil, fmt.Errorf("qontak: read response: %w", err)
+		}
+		if int64(len(raw)) > c.maxBody {
+			return nil, nil, fmt.Errorf("qontak: response larger than %d bytes", c.maxBody)
+		}
+		if c.tokens == nil || resp.StatusCode != http.StatusUnauthorized || attempt > 0 {
+			return resp, raw, nil
+		}
+		if _, err := c.refresh(ctx, sent); err != nil {
+			return nil, nil, err
+		}
+	}
+}
+
+// hasBody reports whether Mekari wants a Digest header on the method.
+func hasBody(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
 }

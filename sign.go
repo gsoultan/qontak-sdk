@@ -62,6 +62,13 @@ func (s *Signer) Authorization(date, method, target string) string {
 		s.Signature(date, method, target) + `"`
 }
 
+// Digest returns the Digest header Mekari wants on POST, PUT, PATCH and
+// DELETE requests: "SHA-256=" and the base64 SHA-256 of the body.
+func Digest(body []byte) string {
+	sum := sha256.Sum256(body)
+	return "SHA-256=" + base64.StdEncoding.EncodeToString(sum[:])
+}
+
 // Sign sets the Date and Authorization headers on r, dated now.
 func (s *Signer) Sign(r *http.Request, now time.Time) {
 	date := FormatDate(now)

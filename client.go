@@ -2,7 +2,10 @@
 // through the Mekari API gateway at https://api.mekari.com.
 //
 // Every request is signed with Mekari HMAC credentials (a client ID and a
-// client secret created at https://developers.mekari.com). The client covers
+// client secret created at https://developers.mekari.com), built with New.
+// Until Qontak stops its legacy API on 31 January 2027, NewWithToken instead
+// takes the access token and refresh token shown in the Qontak dashboard.
+// The client covers
 // the WhatsApp side of Qontak Chat: channel integrations, message templates,
 // template broadcasts to one number or to a contact list, contact lists,
 // session messages in a room, rooms, the file uploader and the webhook
@@ -32,11 +35,14 @@ const DefaultTimeout = 30 * time.Second
 // DefaultMaxResponseBytes bounds how much of one response the client reads.
 const DefaultMaxResponseBytes = 8 << 20
 
-// Client calls the Qontak API with one set of Mekari HMAC credentials.
+// Client calls the Qontak API with one set of credentials: Mekari HMAC
+// credentials, or a dashboard token pair on the legacy API.
 type Client struct {
 	base     *url.URL
+	prefix   string
 	clientID string
-	signer   *Signer
+	signer   *Signer    // HMAC credentials; nil for a token client
+	tokens   *tokenAuth // a token pair; nil for an HMAC client
 	http     *http.Client
 	now      func() time.Time
 	maxBody  int64
@@ -85,7 +91,8 @@ func WithInsecureHTTP() Option {
 	}
 }
 
-// WithClock sets the clock used for the Date header. Tests use it.
+// WithClock sets the clock used for the Date header and token expiry. Tests
+// use it.
 func WithClock(now func() time.Time) Option {
 	return func(c *Client) error {
 		if now == nil {
@@ -125,16 +132,26 @@ func New(clientID, clientSecret string, opts ...Option) (*Client, error) {
 	if strings.TrimSpace(clientID) == "" || clientSecret == "" {
 		return nil, errors.New("qontak: client ID and client secret are required")
 	}
-	base, _ := url.Parse(DefaultBaseURL)
-	c := &Client{
-		base:     base,
-		clientID: clientID,
-		signer:   NewSigner(clientID, clientSecret),
-		http:     &http.Client{Timeout: DefaultTimeout},
-		now:      time.Now,
-		maxBody:  DefaultMaxResponseBytes,
-		agent:    defaultAgent,
+	c := newClient(DefaultBaseURL)
+	c.clientID = clientID
+	c.signer = NewSigner(clientID, clientSecret)
+	return c.finish(opts)
+}
+
+func newClient(base string) *Client {
+	u, _ := url.Parse(base)
+	return &Client{
+		base:    u,
+		prefix:  chatPrefix,
+		http:    &http.Client{Timeout: DefaultTimeout},
+		now:     time.Now,
+		maxBody: DefaultMaxResponseBytes,
+		agent:   defaultAgent,
 	}
+}
+
+// finish applies the options and checks what they left.
+func (c *Client) finish(opts []Option) (*Client, error) {
 	for _, o := range opts {
 		if err := o(c); err != nil {
 			return nil, err
@@ -155,5 +172,6 @@ func New(clientID, clientSecret string, opts ...Option) (*Client, error) {
 	return c, nil
 }
 
-// ClientID is the Mekari client ID the client signs with.
+// ClientID is the Mekari client ID the client signs with; empty for a token
+// client.
 func (c *Client) ClientID() string { return c.clientID }
