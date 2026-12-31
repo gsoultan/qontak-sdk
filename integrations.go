@@ -1,6 +1,7 @@
 package qontak
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"net/url"
@@ -26,9 +27,24 @@ type Integration struct {
 	CreatedAt      time.Time `json:"created_at"`
 	Settings       struct {
 		AccountName string `json:"account_name"`
-		// ServerWaID is the business phone number in international form.
+		// ServerWaID is the business phone number of an on-premise ("wa")
+		// integration, in international form.
 		ServerWaID string `json:"server_wa_id"`
+		// PhoneNumber is the business phone number of a WhatsApp Cloud
+		// ("wa_cloud") integration, as Meta displays it:
+		// "+62 851-0000-0000".
+		PhoneNumber string `json:"phone_number"`
 	} `json:"settings"`
+}
+
+// Phone is the integration's business phone number as Qontak words it, with
+// or without a plus, spaces and dashes, or "" when Qontak gives none. The two
+// WhatsApp APIs keep it in different settings.
+func (i Integration) Phone() string {
+	if i.Cloud() {
+		return cmp.Or(i.Settings.PhoneNumber, i.Settings.ServerWaID)
+	}
+	return cmp.Or(i.Settings.ServerWaID, i.Settings.PhoneNumber)
 }
 
 // IsWhatsApp reports whether the integration is a WhatsApp number of either

@@ -130,6 +130,24 @@ func TestErrorClassification(t *testing.T) {
 	}
 }
 
+func TestIntegrationPhone(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"on-premise", `{"target_channel":"wa","settings":{"server_wa_id":"6281100000000"}}`, "6281100000000"},
+		{"cloud", `{"target_channel":"wa_cloud","settings":{"account_name":"Test","phone_number":"+62 851-0000-0000","phone_number_id":"3740060059368798"}}`, "+62 851-0000-0000"},
+		{"none", `{"target_channel":"wa_cloud","settings":{}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var in qontak.Integration
+			if err := json.Unmarshal([]byte(tc.body), &in); err != nil {
+				t.Fatal(err)
+			}
+			if got := in.Phone(); got != tc.want {
+				t.Errorf("Phone() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestIntegrationsAndTemplates(t *testing.T) {
 	srv := qontaktest.New()
 	defer srv.Close()
